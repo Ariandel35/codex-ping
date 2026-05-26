@@ -1,0 +1,8 @@
+.DS_Store
+.Rhistory
+__pycache__/
+*.log
+*.tmp
+applewatch-notify.env
+codex-notify.env
+.env
