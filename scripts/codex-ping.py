@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from string import Formatter
 from typing import Callable
 
 
@@ -132,6 +133,104 @@ def first_value(config: dict[str, str], keys: list[str], default: str = "") -> s
     return default
 
 
+def flag_enabled(config: dict[str, str], key: str, default: bool = False) -> bool:
+    raw = value(config, key)
+    if not raw:
+        return default
+    return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def int_value(config: dict[str, str], key: str, default: int) -> int:
+    raw = value(config, key)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars == 1:
+        return "…"
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def newest_session_files(home: Path, limit: int = 25) -> list[Path]:
+    roots = [home / "sessions", home / "archived_sessions"]
+    files: list[tuple[float, Path]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    files.sort(reverse=True, key=lambda item: item[0])
+    return [path for _, path in files[:limit]]
+
+
+def tail_lines(path: Path, max_bytes: int) -> list[str]:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            data = handle.read()
+    except OSError:
+        return []
+
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def latest_agent_message(config: dict[str, str]) -> str:
+    max_age = int_value(config, "CODEX_NOTIFY_LAST_MESSAGE_MAX_AGE_SECONDS", 900)
+    tail_bytes = int_value(config, "CODEX_NOTIFY_SESSION_TAIL_BYTES", 1_048_576)
+    now = int(time.time())
+
+    for path in newest_session_files(codex_home()):
+        for line in reversed(tail_lines(path, tail_bytes)):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            payload = entry.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "task_complete":
+                continue
+
+            message = payload.get("last_agent_message")
+            if not isinstance(message, str) or not message.strip():
+                continue
+
+            completed_at = payload.get("completed_at")
+            if max_age > 0 and isinstance(completed_at, int) and abs(now - completed_at) > max_age:
+                continue
+
+            return message.strip()
+    return ""
+
+
+class SafeFormatDict(dict):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def render_template(template: str, values: dict[str, str]) -> str:
+    field_names = [item[1] for item in Formatter().parse(template) if item[1]]
+    available = SafeFormatDict(values)
+    for field_name in field_names:
+        root_name = field_name.split(".", 1)[0].split("[", 1)[0]
+        available.setdefault(root_name, "{" + field_name + "}")
+    try:
+        return template.format_map(available).replace("\\n", "\n")
+    except (KeyError, ValueError):
+        return template.replace("\\n", "\n")
+
+
 def title_and_message(config: dict[str, str], args: argparse.Namespace) -> tuple[str, str]:
     title = first_value(config, ["CODEX_NOTIFY_TITLE", "CODEX_PUSHOVER_TITLE"], "Codex")
 
@@ -141,8 +240,36 @@ def title_and_message(config: dict[str, str], args: argparse.Namespace) -> tuple
     if args.test:
         default_message = f"Codex test notification from {host}: {timestamp}"
 
-    message = first_value(config, ["CODEX_NOTIFY_MESSAGE", "CODEX_PUSHOVER_MESSAGE"], default_message)
-    return title, message
+    last_message = ""
+    if not args.test and flag_enabled(config, "CODEX_NOTIFY_INCLUDE_LAST_MESSAGE"):
+        last_message = latest_agent_message(config)
+        if last_message:
+            default_message = last_message
+
+    explicit_message = first_value(config, ["CODEX_NOTIFY_MESSAGE", "CODEX_PUSHOVER_MESSAGE"])
+    template = value(config, "CODEX_NOTIFY_MESSAGE_TEMPLATE")
+    if explicit_message:
+        message = explicit_message
+    elif template:
+        message = render_template(
+            template,
+            {
+                "host": host,
+                "time": timestamp,
+                "timestamp": timestamp,
+                "last_message": last_message,
+                "default_message": default_message,
+            },
+        )
+    else:
+        message = default_message
+
+    max_chars = int_value(
+        config,
+        "CODEX_NOTIFY_MESSAGE_MAX_CHARS",
+        int_value(config, "CODEX_NOTIFY_LAST_MESSAGE_MAX_CHARS", 900),
+    )
+    return title, truncate_text(message, max_chars)
 
 
 def provider_list(config: dict[str, str]) -> list[str]:
@@ -362,7 +489,18 @@ def dry_run(config: dict[str, str], providers: list[str], title: str, message: s
     print(f"providers: {', '.join(providers) if providers else '(none configured)'}")
     print(f"title: {title}")
     print(f"message: {message}")
-    for key in sorted(SENSITIVE_KEYS | {"CODEX_NOTIFY_PROVIDER", "CODEX_NOTIFY_PROVIDERS", "NTFY_TOPIC", "BARK_SERVER", "NTFY_SERVER"}):
+    for key in sorted(
+        SENSITIVE_KEYS
+        | {
+            "BARK_SERVER",
+            "CODEX_NOTIFY_INCLUDE_LAST_MESSAGE",
+            "CODEX_NOTIFY_MESSAGE_MAX_CHARS",
+            "CODEX_NOTIFY_PROVIDER",
+            "CODEX_NOTIFY_PROVIDERS",
+            "NTFY_SERVER",
+            "NTFY_TOPIC",
+        }
+    ):
         found = redact(config, key)
         if found:
             print(f"{key}={found}")

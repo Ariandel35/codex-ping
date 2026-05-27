@@ -141,6 +141,34 @@ CODEX_NOTIFY_DESKTOP=1
 Set `CODEX_NOTIFY_DESKTOP=0` if you do not want the hook to also call Codex
 Desktop's local completion notifier when it is available.
 
+## Include The Codex Reply
+
+Codex writes the final assistant message for each completed turn to its local
+session log. Codex Ping can read the latest `task_complete.last_agent_message`
+and send it as the notification body:
+
+```sh
+CODEX_NOTIFY_INCLUDE_LAST_MESSAGE=1
+CODEX_NOTIFY_MESSAGE_MAX_CHARS=900
+```
+
+Use a template if you want context around the reply:
+
+```sh
+CODEX_NOTIFY_MESSAGE_TEMPLATE='Codex on {host} at {time}:\n{last_message}'
+```
+
+Supported template fields:
+
+- `{host}`: machine hostname
+- `{time}` or `{timestamp}`: local send time
+- `{last_message}`: latest Codex final reply
+- `{default_message}`: fallback completion message
+
+If `CODEX_NOTIFY_MESSAGE` is set, it takes precedence over the log-derived
+reply. Keep `CODEX_NOTIFY_MESSAGE_MAX_CHARS` conservative for providers with
+short notification limits.
+
 ## Dry Run
 
 ```sh
@@ -170,7 +198,9 @@ The uninstallers remove the installed hook and script. They leave
 
 Do not commit real provider tokens, ntfy topics, Telegram bot tokens, webhook
 URLs, or generated local env files. This repository only includes example env
-files.
+files. If you enable `CODEX_NOTIFY_INCLUDE_LAST_MESSAGE`, Codex replies may be
+sent to the configured notification provider, so treat that provider as part of
+your data boundary.
 
 ## License
 

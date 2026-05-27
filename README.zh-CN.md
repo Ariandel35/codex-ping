@@ -136,6 +136,32 @@ CODEX_NOTIFY_DESKTOP=1
 CODEX_NOTIFY_DESKTOP=0
 ```
 
+## 推送 Codex 回复内容
+
+Codex 会把每轮完成时的最终回复写入本地 session 日志。Codex Ping 可以读取最新的
+`task_complete.last_agent_message`，并把它作为通知正文发送：
+
+```sh
+CODEX_NOTIFY_INCLUDE_LAST_MESSAGE=1
+CODEX_NOTIFY_MESSAGE_MAX_CHARS=900
+```
+
+如果想在回复前加机器名或时间，可以用模板：
+
+```sh
+CODEX_NOTIFY_MESSAGE_TEMPLATE='Codex on {host} at {time}:\n{last_message}'
+```
+
+支持的模板字段：
+
+- `{host}`：机器 hostname
+- `{time}` 或 `{timestamp}`：本地发送时间
+- `{last_message}`：最近一次 Codex 最终回复
+- `{default_message}`：默认完成提醒
+
+如果设置了 `CODEX_NOTIFY_MESSAGE`，它会优先生效，不再读取回复内容。不同 provider
+的通知长度限制不同，建议保留 `CODEX_NOTIFY_MESSAGE_MAX_CHARS`，避免正文过长。
+
 ## Dry Run
 
 ```sh
@@ -164,7 +190,9 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ## 安全
 
 不要提交真实 token、ntfy topic、Telegram bot token、webhook URL 或本地生成的
-env 文件。仓库里只保留示例模板。
+env 文件。仓库里只保留示例模板。如果启用 `CODEX_NOTIFY_INCLUDE_LAST_MESSAGE`，
+Codex 的回复内容会被发送给你配置的通知 provider，所以要把这个 provider 也视为你的
+数据边界的一部分。
 
 ## License
 
