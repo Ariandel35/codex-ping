@@ -169,6 +169,21 @@ If `CODEX_NOTIFY_MESSAGE` is set, it takes precedence over the log-derived
 reply. Keep `CODEX_NOTIFY_MESSAGE_MAX_CHARS` conservative for providers with
 short notification limits.
 
+Subagent completions are ignored by default, so a workflow that uses helper
+agents only sends the main task's final reply. To also notify for subagents:
+
+```sh
+CODEX_NOTIFY_INCLUDE_SUBAGENTS=1
+```
+
+Codex Ping also waits for a fresh `task_complete` event before sending by
+default. This is what lets subagent hook calls skip themselves cleanly. If you
+need the older "always send a fixed message whenever the hook runs" behavior:
+
+```sh
+CODEX_NOTIFY_REQUIRE_TASK_COMPLETE=0
+```
+
 ## Dry Run
 
 ```sh

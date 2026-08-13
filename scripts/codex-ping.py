@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -24,6 +25,11 @@ from pathlib import Path
 from string import Formatter
 from typing import Callable
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 
 SENSITIVE_KEYS = {
     "BARK_KEY",
@@ -37,6 +43,7 @@ SENSITIVE_KEYS = {
 }
 
 PLACEHOLDER_PREFIXES = ("your_", "YOUR_", "<", "replace_me")
+SUBAGENT_THREAD_SOURCE = "subagent"
 
 
 class NotifyError(RuntimeError):
@@ -186,12 +193,67 @@ def tail_lines(path: Path, max_bytes: int) -> list[str]:
     return data.decode("utf-8", errors="replace").splitlines()
 
 
-def latest_agent_message(config: dict[str, str]) -> str:
+def session_meta_payloads(path: Path, max_lines: int = 32) -> list[dict[str, object]]:
+    payloads: list[dict[str, object]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for index, line in enumerate(handle):
+                if index >= max_lines:
+                    break
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") != "session_meta":
+                    continue
+                payload = entry.get("payload")
+                if isinstance(payload, dict):
+                    payloads.append(payload)
+    except OSError:
+        return []
+    return payloads
+
+
+def is_subagent_session(path: Path) -> bool:
+    for payload in session_meta_payloads(path):
+        thread_source = payload.get("thread_source")
+        if isinstance(thread_source, str) and thread_source.lower() == SUBAGENT_THREAD_SOURCE:
+            return True
+
+        agent_path = payload.get("agent_path")
+        if isinstance(agent_path, str) and agent_path.strip():
+            return True
+    return False
+
+
+def is_subagent_task_payload(payload: dict[str, object]) -> bool:
+    thread_source = payload.get("thread_source")
+    if isinstance(thread_source, str) and thread_source.lower() == SUBAGENT_THREAD_SOURCE:
+        return True
+
+    parent_thread_id = payload.get("sub_agent_parent_thread_id")
+    if isinstance(parent_thread_id, str) and parent_thread_id.strip():
+        return True
+
+    depth = payload.get("sub_agent_depth")
+    return isinstance(depth, int) and depth > 0
+
+
+def latest_task_complete(
+    config: dict[str, str],
+    min_completed_at: int = 0,
+) -> dict[str, str | int] | None:
     max_age = int_value(config, "CODEX_NOTIFY_LAST_MESSAGE_MAX_AGE_SECONDS", 900)
+    scan_limit = int_value(config, "CODEX_NOTIFY_SESSION_SCAN_LIMIT", 50)
     tail_bytes = int_value(config, "CODEX_NOTIFY_SESSION_TAIL_BYTES", 1_048_576)
     now = int(time.time())
+    best: dict[str, str | int] | None = None
+    include_subagents = flag_enabled(config, "CODEX_NOTIFY_INCLUDE_SUBAGENTS")
 
-    for path in newest_session_files(codex_home()):
+    for path in newest_session_files(codex_home(), limit=scan_limit):
+        if not include_subagents and is_subagent_session(path):
+            continue
+
         for line in reversed(tail_lines(path, tail_bytes)):
             try:
                 entry = json.loads(line)
@@ -201,17 +263,88 @@ def latest_agent_message(config: dict[str, str]) -> str:
             payload = entry.get("payload")
             if not isinstance(payload, dict) or payload.get("type") != "task_complete":
                 continue
+            if not include_subagents and is_subagent_task_payload(payload):
+                continue
 
             message = payload.get("last_agent_message")
             if not isinstance(message, str) or not message.strip():
                 continue
 
             completed_at = payload.get("completed_at")
+            if not isinstance(completed_at, int):
+                continue
+            if completed_at < min_completed_at:
+                continue
             if max_age > 0 and isinstance(completed_at, int) and abs(now - completed_at) > max_age:
                 continue
 
-            return message.strip()
-    return ""
+            digest = hashlib.sha256(message.strip().encode("utf-8")).hexdigest()[:16]
+            candidate: dict[str, str | int] = {
+                "completed_at": completed_at,
+                "fingerprint": f"{path}:{completed_at}:{digest}",
+                "message": message.strip(),
+                "path": str(path),
+            }
+            if best is None or completed_at > int(best["completed_at"]):
+                best = candidate
+            break
+    return best
+
+
+def wait_for_task_complete(config: dict[str, str], started_at: int) -> dict[str, str | int] | None:
+    wait_seconds = max(0, int_value(config, "CODEX_NOTIFY_WAIT_SECONDS", 8))
+    grace_seconds = max(0, int_value(config, "CODEX_NOTIFY_COMPLETION_GRACE_SECONDS", 10))
+    min_completed_at = max(0, started_at - grace_seconds)
+    deadline = time.monotonic() + wait_seconds
+
+    while True:
+        found = latest_task_complete(config, min_completed_at=min_completed_at)
+        if found:
+            return found
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def latest_agent_message(config: dict[str, str]) -> str:
+    found = latest_task_complete(config)
+    return str(found["message"]) if found else ""
+
+
+def claim_notification(config: dict[str, str], fingerprint: str) -> bool:
+    if not fingerprint:
+        return True
+
+    state_path = Path(value(config, "CODEX_NOTIFY_STATE_FILE", str(codex_home() / "codex-ping-state.json"))).expanduser()
+    ttl_seconds = max(60, int_value(config, "CODEX_NOTIFY_DEDUPE_TTL_SECONDS", 604800))
+    now = int(time.time())
+    cutoff = now - ttl_seconds
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_name(state_path.name + ".lock")
+
+    with lock_path.open("w", encoding="utf-8") as lock_handle:
+        if fcntl is not None:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+        try:
+            raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_state = {}
+
+        raw_sent = raw_state.get("sent") if isinstance(raw_state, dict) else {}
+        sent: dict[str, int] = {}
+        if isinstance(raw_sent, dict):
+            for key, value_ in raw_sent.items():
+                if isinstance(key, str) and isinstance(value_, int) and value_ >= cutoff:
+                    sent[key] = value_
+
+        if fingerprint in sent:
+            return False
+
+        sent[fingerprint] = now
+        tmp_path = state_path.with_name(state_path.name + ".tmp")
+        tmp_path.write_text(json.dumps({"sent": sent}, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(state_path)
+        return True
 
 
 class SafeFormatDict(dict):
@@ -231,7 +364,11 @@ def render_template(template: str, values: dict[str, str]) -> str:
         return template.replace("\\n", "\n")
 
 
-def title_and_message(config: dict[str, str], args: argparse.Namespace) -> tuple[str, str]:
+def title_and_message(
+    config: dict[str, str],
+    args: argparse.Namespace,
+    completion_message: str = "",
+) -> tuple[str, str]:
     title = first_value(config, ["CODEX_NOTIFY_TITLE", "CODEX_PUSHOVER_TITLE"], "Codex")
 
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -240,9 +377,10 @@ def title_and_message(config: dict[str, str], args: argparse.Namespace) -> tuple
     if args.test:
         default_message = f"Codex test notification from {host}: {timestamp}"
 
-    last_message = ""
+    last_message = completion_message
     if not args.test and flag_enabled(config, "CODEX_NOTIFY_INCLUDE_LAST_MESSAGE"):
-        last_message = latest_agent_message(config)
+        if not last_message:
+            last_message = latest_agent_message(config)
         if last_message:
             default_message = last_message
 
@@ -493,10 +631,12 @@ def dry_run(config: dict[str, str], providers: list[str], title: str, message: s
         SENSITIVE_KEYS
         | {
             "BARK_SERVER",
+            "CODEX_NOTIFY_INCLUDE_SUBAGENTS",
             "CODEX_NOTIFY_INCLUDE_LAST_MESSAGE",
             "CODEX_NOTIFY_MESSAGE_MAX_CHARS",
             "CODEX_NOTIFY_PROVIDER",
             "CODEX_NOTIFY_PROVIDERS",
+            "CODEX_NOTIFY_REQUIRE_TASK_COMPLETE",
             "NTFY_SERVER",
             "NTFY_TOPIC",
         }
@@ -507,14 +647,37 @@ def dry_run(config: dict[str, str], providers: list[str], title: str, message: s
 
 
 def main() -> int:
+    started_at = int(time.time())
     args = parse_args()
     config = load_config(args)
-    title, message = title_and_message(config, args)
-    providers = provider_list(config)
 
     if args.dry_run:
+        title, message = title_and_message(config, args)
+        providers = provider_list(config)
         dry_run(config, providers, title, message)
         return 0
+
+    completion: dict[str, str | int] | None = None
+    require_completion = flag_enabled(
+        config,
+        "CODEX_NOTIFY_REQUIRE_TASK_COMPLETE",
+        True,
+    )
+    if not args.test and not args.message and require_completion:
+        completion = wait_for_task_complete(config, started_at)
+        if completion is None:
+            print("codex-ping: no fresh task_complete found; skipping notification", file=sys.stderr)
+            return 0
+        if not claim_notification(config, str(completion["fingerprint"])):
+            print("codex-ping: duplicate task_complete; skipping notification", file=sys.stderr)
+            return 0
+
+    title, message = title_and_message(
+        config,
+        args,
+        str(completion["message"]) if completion else "",
+    )
+    providers = provider_list(config)
 
     maybe_run_desktop_notifier(config, args)
 

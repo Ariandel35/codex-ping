@@ -162,6 +162,21 @@ CODEX_NOTIFY_MESSAGE_TEMPLATE='Codex on {host} at {time}:\n{last_message}'
 如果设置了 `CODEX_NOTIFY_MESSAGE`，它会优先生效，不再读取回复内容。不同 provider
 的通知长度限制不同，建议保留 `CODEX_NOTIFY_MESSAGE_MAX_CHARS`，避免正文过长。
 
+默认会忽略子 agent 的完成事件，所以使用子 agent 的流程只会推送主任务的最终回复。
+如果你也想收到子 agent 通知，可以设置：
+
+```sh
+CODEX_NOTIFY_INCLUDE_SUBAGENTS=1
+```
+
+Codex Ping 默认也会等到新的 `task_complete` 事件后才发送通知。这样子 agent 的
+hook 调用会因为找不到主任务完成事件而自动跳过。如果你需要旧版“hook 一触发就发送固定文案”
+的行为，可以设置：
+
+```sh
+CODEX_NOTIFY_REQUIRE_TASK_COMPLETE=0
+```
+
 ## Dry Run
 
 ```sh
